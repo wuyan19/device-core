@@ -1,0 +1,5 @@
+/target/
+/config/
+.env
+*.key*
+/.tauri/

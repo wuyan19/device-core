@@ -1,0 +1,60 @@
+name: DeviceCore
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  discovery-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Test device discovery on macOS
+        run: cargo test --locked -p ss-device --lib discovery
+      # 系统凭据库的真实往返(钥匙串):macOS 后端在 Windows 开发机上只能 type-check,
+      # 这是唯一会真正执行它的地方。
+      - name: Test credential vault on macOS
+        run: cargo test --locked -p ss-credentials
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.os }}
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config gnome-keyring dbus-daemon libsecret-tools
+
+      - name: Run standalone device runtime
+        run: cargo run --locked -p device-runtime --example loopback
+
+      - name: Run tests
+        shell: bash
+        run: |
+          tests=(cargo test --locked --workspace --no-fail-fast)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Use a disposable keyring and verify Secret Service before running vault tests.
+            export XDG_DATA_HOME="$(mktemp -d)"
+            dbus-run-session -- bash -euo pipefail -c '
+              head -c 32 /dev/urandom | base64 | gnome-keyring-daemon --unlock --components=secrets
+              printf probe | secret-tool store --label=CI serial-studio ci
+              test "$(secret-tool lookup serial-studio ci)" = probe
+              exec "$@"
+            ' bash "${tests[@]}"
+          else
+            "${tests[@]}"
+          fi
