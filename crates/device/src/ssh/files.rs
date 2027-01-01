@@ -223,6 +223,7 @@ pub async fn execute(
     host_id: &str,
     operation: FileOperation,
 ) -> Result<FileResult, String> {
+    let _worker = ssh.tasks.enter().ok_or("SSH runtime closed")?;
     operation.validate()?;
     let token = operation.session().map(str::to_owned);
     match tokio::time::timeout(TIMEOUT, execute_inner(ssh, devices, owner, host_id, operation)).await {
@@ -262,14 +263,15 @@ async fn execute_inner(
             .into_iter()
             .find(|r| r.id == host_id);
         let (connection, path) = if let Some(record) = record {
-            let ssh = super::session::connect_and_auth(
-                &record,
-                ssh.recovery(),
-                ssh.dial(&record.id, crate::discovery::Origin::Files),
-                crate::discovery::Origin::Files,
-            )
-            .await
-            .map_err(|e| e.message())?;
+            let ssh = ssh
+                .scoped(super::session::connect_and_auth(
+                    &record,
+                    ssh.recovery(),
+                    ssh.dial(&record.id, crate::discovery::Origin::Files),
+                    crate::discovery::Origin::Files,
+                ))
+                .await
+                .map_err(|e| e.message())?;
             match open_sftp(&ssh).await {
                 Ok((sftp, posix_rename, path)) => (
                     Connection::Local {
@@ -321,7 +323,7 @@ async fn execute_inner(
             .insert(token.clone(), session);
         let weak = Arc::downgrade(&store.sessions);
         let key = token.clone();
-        tokio::spawn(async move {
+        ssh.tasks.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let Some(map) = weak.upgrade() else {
@@ -499,6 +501,11 @@ async fn close_session(session: &FileSession) {
     })
     .await;
 }
+pub(super) async fn shutdown(ssh: &SshManager) {
+    let sessions = std::mem::take(&mut *ssh.files.sessions.lock().unwrap());
+    futures_util::future::join_all(sessions.values().map(|s| close_session(s))).await;
+}
+
 pub async fn release_owner(ssh: &SshManager, owner: &str) {
     let sessions = {
         let mut map = ssh.files.sessions.lock().unwrap();

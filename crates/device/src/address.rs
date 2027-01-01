@@ -62,6 +62,7 @@ struct Inner {
     /// 遮蔽不了远端真实口。
     device_real_names: RwLock<HashMap<String, std::collections::HashSet<String>>>,
     /// watcher 是否已启动(惰性:首次 resolver 调用时才需要 runtime)。
+    tasks: ss_core::tasks::Tasks,
     watcher_started: AtomicBool,
     /// 重建触发源:set_alias / 设备 Ports diff / 设备注册表变更都发此广播。
     meta_bus: broadcast::Sender<()>,
@@ -83,6 +84,7 @@ struct RealNames {
 }
 
 impl AddressResolver {
+    pub async fn shutdown(&self) { self.inner.tasks.shutdown().await; }
     /// 生产构造。不立即 spawn watcher(new() 可能不在 runtime 内);
     /// 首次经 [`Self::key_resolver_fn`] / [`Self::lookup_port`] 调用时同步重建一次
     /// 再惰性拉起订阅循环。
@@ -92,6 +94,11 @@ impl AddressResolver {
         meta_bus: broadcast::Sender<()>,
         self_id: Arc<str>,
     ) -> Self {
+        let storage = crate::config::Storage::current();
+        let meta_loader: MetaLoader = match storage {
+            Some(root) => Arc::new(move || crate::port_meta_store::load_at(root.root())),
+            None => Arc::new(crate::port_meta_store::load),
+        };
         Self {
             inner: Arc::new(Inner {
                 devices,
@@ -100,9 +107,10 @@ impl AddressResolver {
                 port_aliases: RwLock::new(HashMap::new()),
                 real_names: RwLock::new(RealNames::default()),
                 device_real_names: RwLock::new(HashMap::new()),
+                tasks: Default::default(),
                 watcher_started: AtomicBool::new(false),
                 meta_bus,
-                meta_loader: Arc::new(crate::port_meta_store::load),
+                meta_loader,
             }),
         }
     }
@@ -299,10 +307,15 @@ impl Inner {
         // 初始状态在调用方线程同步重建(单个小文件读,毫秒级,一次性);
         // 后续重建走 spawn_blocking——不阻塞 tokio worker。
         this.rebuild();
-        tokio::spawn(async move {
+        let this = Arc::downgrade(&this);
+        self.tasks.spawn(async move {
             while let Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) = rx.recv().await {
-                let t = Arc::clone(&this);
-                let _ = tokio::task::spawn_blocking(move || t.rebuild()).await;
+                let Some(t) = this.upgrade() else { break };
+                let Some(worker) = t.tasks.enter() else { break };
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _worker = worker;
+                    t.rebuild();
+                }).await;
             }
         });
     }
@@ -468,6 +481,7 @@ mod tests {
                     "uuid-b".to_string(),
                     std::collections::HashSet::from(["com9".to_string()]),
                 )])),
+                tasks: Default::default(),
                 watcher_started: AtomicBool::new(true),
                 meta_bus: meta_tx,
                 meta_loader: Arc::new(std::collections::BTreeMap::new),
@@ -507,6 +521,7 @@ mod tests {
                     "uuid-b".to_string(),
                     std::collections::HashSet::from(["com9".to_string()]),
                 )])),
+                tasks: Default::default(),
                 watcher_started: AtomicBool::new(true),
                 meta_bus: meta_tx,
                 meta_loader: Arc::new(std::collections::BTreeMap::new),
@@ -582,6 +597,7 @@ mod tests {
                 port_aliases: RwLock::new(HashMap::new()),
                 real_names: RwLock::new(RealNames::default()),
                 device_real_names: RwLock::new(HashMap::new()),
+                tasks: Default::default(),
                 watcher_started: AtomicBool::new(false),
                 meta_bus: meta_tx,
                 meta_loader: loader,

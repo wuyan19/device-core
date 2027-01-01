@@ -120,6 +120,7 @@ impl SshOpenError {
 
 /// SSH 设备管理器。挂在 AppState(跨 ServiceSupervisor 热重启保留)。
 pub struct SshManager {
+    storage: Option<crate::config::Storage>,
     pub files: files::FileStore,
     /// 内存权威注册表(构造时读盘;save/remove 后同步)。
     registry: Mutex<Vec<SshHostRecord>>,
@@ -129,6 +130,7 @@ pub struct SshManager {
     /// 生灭——关闭/断开即失,不落盘(区别于端点定义别名,后者在注册表)。
     instance_aliases: Mutex<std::collections::HashMap<String, String>>,
     /// 地址找回(候选来源 + 通知出口)。装配点与 DeviceClientManager 共享同一实例。
+    tasks: ss_core::tasks::Tasks,
     recovery: Recovery,
     offers: recovered::Offers,
     /// "连接一次":(hostId, 操作入口) → (临时地址, 选定时刻)。下一次连接消费,过期作废。
@@ -152,7 +154,9 @@ impl SshManager {
 
     /// 读 ssh_hosts.json 构造(生产组装点)。
     pub fn from_registry() -> Self {
+        let storage = crate::config::Storage::current();
         Self {
+            storage,
             files: Default::default(),
             registry: Mutex::new(
                 managed::load()
@@ -162,9 +166,24 @@ impl SshManager {
             ),
             sessions: Mutex::new(Vec::new()),
             instance_aliases: Mutex::new(std::collections::HashMap::new()),
+            tasks: Default::default(),
             recovery: Recovery::local(),
             offers: Default::default(),
             once: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn with_storage<T>(&self, f: impl FnOnce() -> T) -> T {
+        match &self.storage {
+            Some(root) => root.with(f),
+            None => f(),
+        }
+    }
+
+    async fn scoped<F: std::future::Future>(&self, f: F) -> F::Output {
+        match &self.storage {
+            Some(root) => root.scope(f).await,
+            None => f.await,
         }
     }
 
@@ -197,7 +216,7 @@ impl SshManager {
             .ok_or("该连接未绑定 MAC 地址,无法按地址找回")?;
         // 连接时照常按原 host:port 核验主机密钥——原目标没有信任记录就无从核验,
         // 提前说明,而不是让用户选完才失败。
-        if store::known_fingerprint(&record.host, record.port).is_none() {
+        if self.with_storage(|| store::known_fingerprint(&record.host, record.port)).is_none() {
             return Err("该连接还没有受信任的主机指纹,无法核对找回地址的身份。请先按原地址连接并确认指纹".into());
         }
         self.recovery.confirm(mac, ip)?;
@@ -211,7 +230,7 @@ impl SshManager {
     /// 桌面测试连接使用独立的一次性选择，不影响普通会话或远程测试请求。
     pub async fn test_connection(&self, record: SshHostRecord) -> Result<(), SshOpenError> {
         let target = self.dial(&record.id, Origin::Test);
-        session::test_with_target(record, self.recovery(), target).await
+        self.scoped(session::test_with_target(record, self.recovery(), target)).await
     }
 
     fn dial(&self, id: &str, origin: Origin) -> recovered::Dial {
@@ -232,10 +251,12 @@ impl SshManager {
     /// 空管理器(测试)。
     pub fn empty() -> Self {
         Self {
+            storage: None,
             files: Default::default(),
             registry: Mutex::new(Vec::new()),
             sessions: Mutex::new(Vec::new()),
             instance_aliases: Mutex::new(std::collections::HashMap::new()),
+            tasks: Default::default(),
             recovery: Recovery::local(),
             offers: Default::default(),
             once: Mutex::new(HashMap::new()),
@@ -415,8 +436,11 @@ impl SshManager {
             if let Some(rec) = list.iter_mut().find(|r| r.id == host_id) {
                 if let Some(ep) = rec.endpoints.iter_mut().find(|e| e.name == name) {
                     ep.alias = trimmed.clone();
-                    store::validate_file()?;
-                    managed::save_registry(&list)?;
+                    let save = || {
+                        store::validate_file()?;
+                        managed::save_registry(&list)
+                    };
+                    self.with_storage(save)?;
                     *self.registry.lock().unwrap() = list;
                     return Ok(true);
                 }
@@ -560,7 +584,7 @@ impl SshManager {
         let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let pin = match &record.auth {
             SshAuthRecord::Shared { fingerprint, .. } | SshAuthRecord::Encrypted { fingerprint, .. } | SshAuthRecord::Credential { fingerprint, .. } => Some(fingerprint.clone()),
-            _ => store::known_fingerprint(&record.host,record.port),
+            _ => self.with_storage(|| store::known_fingerprint(&record.host, record.port)),
         };
         let peer = Arc::new(std::sync::OnceLock::new());
         let session = Arc::new(SshSession {
@@ -568,10 +592,10 @@ impl SshManager {
             cmd_tx: cmd_tx.clone(),
             dead: Arc::clone(&dead),
         });
-        let rt = tokio::runtime::Handle::current();
         let recovery = self.recovery.clone();
         let target = self.dial(&record.id, Origin::Session);
-        rt.spawn(run_session(
+        let task = run_session(
+            self.tasks.clone(),
             record.clone(),
             pin,
             cmd_rx,
@@ -579,9 +603,23 @@ impl SshManager {
             peer,
             recovery,
             target,
-        ));
+        );
+        let storage = self.storage.clone();
+        self.tasks.spawn(async move {
+            match storage {
+                Some(root) => root.scope(task).await,
+                None => task.await,
+            }
+        });
         sessions.push((record.id.clone(), Arc::clone(&session)));
         session
+    }
+
+    pub async fn shutdown(&self) {
+        self.tasks.cancel();
+        self.sessions.lock().unwrap().clear();
+        self.tasks.shutdown().await;
+        files::shutdown(self).await;
     }
 
     fn drop_session(&self, host_id: &str) {

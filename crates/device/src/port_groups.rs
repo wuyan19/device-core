@@ -77,7 +77,11 @@ pub struct PortGroupsStore {
 
 impl PortGroupsStore {
     pub fn from_config(server_id: &str) -> Self {
-        match crate::config::config_dir() {
+        Self::from_root(crate::config::config_dir().as_deref(), server_id)
+    }
+
+    pub fn from_root(root: Option<&std::path::Path>, server_id: &str) -> Self {
+        match root {
             Some(dir) => Self::at(Some(dir.join("port-groups.json")), server_id),
             None => Self::with_state(None, server_id, Err("无法定位分组配置目录".into())),
         }

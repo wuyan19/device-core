@@ -59,6 +59,10 @@ impl Offers {
 impl SshManager {
     /// 桌面确认入口。与普通编辑串行化，保留已通过新地址建立的终端。
     pub fn save_recovered(&self, id: &str, token: &str) -> Result<(), String> {
+        self.with_storage(|| self.save_recovered_in(id, token))
+    }
+
+    fn save_recovered_in(&self, id: &str, token: &str) -> Result<(), String> {
         let _edit = managed::EDIT.lock().unwrap();
         let mut offers = self.offers.0.lock().unwrap();
         let offer = offers

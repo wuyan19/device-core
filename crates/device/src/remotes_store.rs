@@ -30,15 +30,20 @@ fn write_locked(p: &Path, list: &[RemoteDevice]) -> Result<(), String> {
     Ok(())
 }
 
-// ===== 公开 API：无目录参数，定位配置目录（Tauri 调用） =====
+// ===== 旧入口转调显式目录版本 =====
 
 /// 读 remotes.json（不存在或解析失败 → 空）。
 /// 昵称不合规(手编文件)不阻断载入——下游解析有 warn+透传兜底——但留痕提醒。
 pub fn load() -> Vec<RemoteDevice> {
-    let _g = LOCK.lock().expect("remotes store lock poisoned");
-    let list = crate::config::config_dir()
-        .map(|d| read_locked(&file_at(&d)))
-        .unwrap_or_default();
+    crate::config::config_dir()
+        .as_deref()
+        .map(load_at)
+        .unwrap_or_default()
+}
+
+pub fn load_at(dir: &Path) -> Vec<RemoteDevice> {
+    let _g = LOCK.lock().unwrap();
+    let list = read_locked(&file_at(dir));
     if let Err(e) = validate_nicknames(&list) {
         tracing::warn!("remotes.json 设备昵称不合规(保存时将被拦截): {e}");
     }
@@ -48,6 +53,13 @@ pub fn load() -> Vec<RemoteDevice> {
 /// 全量写 remotes.json（前端 Tauri 用：内存权威整张覆盖）。
 /// 写前校验设备昵称(寻址语义的硬约束,见 validate_nicknames)。
 pub fn save(list: &[RemoteDevice]) -> Result<(), String> {
+    save_at(
+        &crate::config::config_dir().ok_or("无法定位配置目录")?,
+        list,
+    )
+}
+
+pub fn save_at(dir: &Path, list: &[RemoteDevice]) -> Result<(), String> {
     let mut normalized = list.to_vec();
     for remote in &mut normalized {
         crate::discovery::normalize(&mut remote.mac)?;
@@ -55,9 +67,7 @@ pub fn save(list: &[RemoteDevice]) -> Result<(), String> {
     let list = normalized.as_slice();
     validate_nicknames(list)?;
     let _g = LOCK.lock().expect("remotes store lock poisoned");
-    let p = crate::config::config_dir()
-        .map(|d| file_at(&d))
-        .ok_or("无法定位配置目录")?;
+    let p = file_at(dir);
     write_locked(&p, list)
 }
 

@@ -24,22 +24,31 @@ fn path() -> Option<PathBuf> {
 /// 内存缓存(mtime 失效):list 是高频路径(每客户端 × 每 meta 变更都拉),每次
 /// 读盘在 async 线程上是 IO 尖峰;写路径单入口(save 后主动更新缓存),外部改动
 /// (手工编辑)最迟下次 mtime 变化后可见——零一致性风险。
-static CACHE: std::sync::Mutex<Option<(std::time::SystemTime, BTreeMap<String, PortMeta>)>> =
-    std::sync::Mutex::new(None);
+static CACHE: std::sync::Mutex<
+    Option<(PathBuf, std::time::SystemTime, BTreeMap<String, PortMeta>)>,
+> = std::sync::Mutex::new(None);
 
 /// 读 ports.json(带 mtime 缓存;不存在或解析失败 → 空)。
 pub fn load() -> BTreeMap<String, PortMeta> {
-    let p = match path() {
+    load_path(path())
+}
+
+pub fn load_at(root: &std::path::Path) -> BTreeMap<String, PortMeta> {
+    load_path(Some(root.join("ports.json")))
+}
+
+fn load_path(path: Option<PathBuf>) -> BTreeMap<String, PortMeta> {
+    let p = match path {
         Some(p) => p,
         None => return BTreeMap::new(),
     };
+    let mut cache = CACHE.lock().unwrap();
     let mtime = p
         .metadata()
         .and_then(|m| m.modified())
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let mut cache = CACHE.lock().unwrap();
-    if let Some((cached_mtime, map)) = cache.as_ref() {
-        if *cached_mtime == mtime {
+    if let Some((cached_path, cached_mtime, map)) = cache.as_ref() {
+        if *cached_path == p && *cached_mtime == mtime {
             return map.clone();
         }
     }
@@ -47,7 +56,7 @@ pub fn load() -> BTreeMap<String, PortMeta> {
         Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
         Err(_) => BTreeMap::new(),
     };
-    *cache = Some((mtime, map.clone()));
+    *cache = Some((p, mtime, map.clone()));
     map
 }
 
@@ -55,12 +64,13 @@ pub fn load() -> BTreeMap<String, PortMeta> {
 pub fn save(map: &BTreeMap<String, PortMeta>) -> Result<(), String> {
     let p = path().ok_or("无法定位配置目录")?;
     let json = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    let mut cache = CACHE.lock().unwrap();
     std::fs::write(&p, json).map_err(|e| format!("写入 {:?} 失败: {}", p, e))?;
     let mtime = p
         .metadata()
         .and_then(|m| m.modified())
         .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    *CACHE.lock().unwrap() = Some((mtime, map.clone()));
+    *cache = Some((p, mtime, map.clone()));
     Ok(())
 }
 
@@ -98,6 +108,8 @@ pub fn apply_alias(map: &mut BTreeMap<String, PortMeta>, port: &str, alias: Opti
 /// 设置端口别名：load → apply_alias → save。
 /// Tauri `set_port_alias` / WS `set_alias` 两入口共用此唯一写入路径。
 pub fn set_alias(port: &str, alias: Option<String>) -> Result<(), String> {
+    static EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = EDIT.lock().unwrap();
     let mut map = load();
     apply_alias(&mut map, port, alias);
     save(&map)

@@ -32,6 +32,10 @@ pub type KeyResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 static NEXT_PORT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 pub struct SerialManager {
+    tasks: crate::tasks::Tasks,
+    io: tokio_util::task::TaskTracker,
+    scripts: std::sync::Mutex<Vec<Weak<std::sync::atomic::AtomicBool>>>,
+    closing: Mutex<()>,
     ports: Arc<Mutex<HashMap<String, PortHandle>>>,
     open_locks: std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>,
     event_bus: Arc<EventBus>,
@@ -65,6 +69,10 @@ impl SerialManager {
         let ports = Arc::new(Mutex::new(HashMap::<String, PortHandle>::new()));
         let (disconnect_tx, disconnect_rx) = mpsc::channel::<Disconnect>(32);
         Self {
+            tasks: Default::default(),
+            io: Default::default(),
+            scripts: Default::default(),
+            closing: Default::default(),
             ports,
             open_locks: std::sync::Mutex::new(HashMap::new()),
             event_bus,
@@ -120,7 +128,7 @@ impl SerialManager {
         if let Some(mut rx) = self.disconnect_rx.lock().unwrap().take() {
             let ports = Arc::clone(&self.ports);
             let bus = Arc::clone(&self.event_bus);
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 while let Some(d) = rx.recv().await {
                     let disconnected = {
                         let mut ports = ports.lock().await;
@@ -142,6 +150,37 @@ impl SerialManager {
                 }
             });
         }
+    }
+
+    pub(crate) fn register_script(&self, abort: &Arc<std::sync::atomic::AtomicBool>)
+        -> Option<tokio_util::task::task_tracker::TaskTrackerToken>
+    {
+        let mut scripts = self.scripts.lock().unwrap();
+        let token = self.tasks.enter()?;
+        scripts.retain(|s| s.strong_count() > 0);
+        scripts.push(Arc::downgrade(abort));
+        Some(token)
+    }
+
+    pub async fn shutdown(&self) {
+        self.tasks.cancel();
+        for abort in self.scripts.lock().unwrap().iter().filter_map(Weak::upgrade) {
+            abort.store(true, Ordering::Relaxed);
+        }
+        self.tasks.shutdown().await;
+        // No new port tasks can start once in-flight opens have drained.
+        let _closing = self.closing.lock().await;
+        self.io.close();
+        let names: Vec<_> = self.ports.lock().await.keys().cloned().collect();
+        for name in names {
+            let _guard = self.open_lock(&name).lock_owned().await;
+            let handle = self.ports.lock().await.remove(&name);
+            if let Some(handle) = handle {
+                Self::teardown(handle).await;
+                self.event_bus.publish(SerialEvent::PortClosed { port: name });
+            }
+        }
+        self.io.wait().await;
     }
 
     pub fn event_bus(&self) -> &EventBus {
@@ -215,6 +254,7 @@ impl SerialManager {
     pub async fn acquire_canonical(
         &self, port: String, config: SerialConfig, session: SessionId,
     ) -> Result<AcquireResult, SerialError> {
+        let _open = self.tasks.enter().ok_or_else(|| SerialError::Disconnected(port.clone()))?;
         self.maybe_spawn_drainer(); // 首次 acquire 启动 drainer(new() 不能 spawn:无 reactor 会 panic)
 
         // Concurrent opens of the same port can replace its underlying SSH channel.
@@ -272,7 +312,9 @@ impl SerialManager {
             let port_name = port.clone();
             let cfg = config.clone();
             // The blocking opener outlives a cancelled acquire, so it must own the lock.
+            let worker = _open.clone();
             let (result, guard) = tokio::task::spawn_blocking(move || {
+                let _worker = worker;
                 let result = opener.open(&port_name, &cfg);
                 (result, open_guard)
             })
@@ -302,8 +344,10 @@ impl SerialManager {
                     let new_instance = NEXT_PORT_INSTANCE.fetch_add(1, Ordering::Relaxed);
                     let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let quit_for_task = Arc::clone(&quit);
-                    let join_handle = tokio::spawn(async move {
-                        port_task::run(
+                    let io = self.io.clone();
+                    let join_handle = self.io.spawn(async move {
+                        port_task::run_tracked(
+                            io,
                             task_name,
                             opened,
                             quit_for_task,
@@ -365,8 +409,10 @@ impl SerialManager {
                 let instance = NEXT_PORT_INSTANCE.fetch_add(1, Ordering::Relaxed);
                 let quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let quit_for_task = Arc::clone(&quit);
-                let join_handle = tokio::spawn(async move {
-                    port_task::run(
+                let io = self.io.clone();
+                let join_handle = self.io.spawn(async move {
+                    port_task::run_tracked(
+                        io,
                         task_name,
                         opened,
                         quit_for_task,
@@ -433,6 +479,8 @@ impl SerialManager {
     pub async fn release_canonical(
         &self, port: &str, session: SessionId,
     ) -> Result<ReleaseOutcome, SerialError> {
+        // Keep a replacement open behind the previous physical writer’s shutdown.
+        let _guard = self.open_lock(port).lock_owned().await;
         // 锁内：判定效果；末位则取出 handle 以便锁外拆毁
         let (outcome, mut teardown_handle) = {
             let mut ports = self.ports.lock().await;
@@ -626,6 +674,10 @@ impl SerialManager {
     }
 
     pub async fn enqueue_write_canonical(&self, port: String, data: Bytes) -> Result<WriteReceipt, SerialError> {
+        self.enqueue_guarded(port, data, None).await
+    }
+
+    async fn enqueue_guarded(&self, port: String, data: Bytes, gate: Option<crate::WriteGateFn>) -> Result<WriteReceipt, SerialError> {
         let (command_tx, pipelined) = {
             let ports = self.ports.lock().await;
             let handle = ports
@@ -640,7 +692,7 @@ impl SerialManager {
 
         let (tx, rx) = oneshot::channel();
         command_tx
-            .send(PortCommand::Write(data, tx))
+            .send(PortCommand::Write(data, tx, gate))
             .await
             .map_err(|_| SerialError::NotOpen(port.clone()))?;
 
@@ -713,6 +765,10 @@ impl SerialManager {
     }
 
     pub async fn send_canonical(&self, port: &str, data: &str, format: &str, auto_newline: bool) -> Result<usize, SerialError> {
+        self.send_guarded_canonical(port, data, format, auto_newline, None).await
+    }
+
+    pub async fn send_guarded_canonical(&self, port: &str, data: &str, format: &str, auto_newline: bool, gate: Option<crate::WriteGateFn>) -> Result<usize, SerialError> {
         let line_ending = self
             .port_line_ending_canonical(port)
             .await
@@ -722,7 +778,7 @@ impl SerialManager {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.write_canonical(port.to_string(), Bytes::from(bytes)).await
+        self.enqueue_guarded(port.to_string(), Bytes::from(bytes), gate).await?.finish().await
     }
 
     /// 破坏性读取缓冲区（空时按 timeout 等待）。
@@ -749,6 +805,16 @@ impl SerialManager {
                 .await
                 .unwrap_or_default(),
         )
+    }
+
+    /// Check ownership again after every wake, before consuming shared bytes.
+    pub async fn drain_guarded_canonical(&self, port: &str, deadline_ms: u64, idle_ms: u64, gate: crate::WriteGateFn) -> Result<Vec<u8>, String> {
+        let buf = self.get_canonical_rx_buffer(port).await.map_err(|e| e.to_string())?;
+        let key = port.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let data = buf.drain_checked(deadline_ms, idle_ms, || gate(&key).is_ok());
+            gate(&key).map(|_| data)
+        }).await.map_err(|e| e.to_string())?
     }
 
     /// 清空缓冲区。

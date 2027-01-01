@@ -9,7 +9,7 @@
 //! handler 经请求扩展里的 `http::request::Parts` 读回头值作 principal 兜底
 //! （参数 token 优先，与 JSON 面解析契约同构）。
 
-use crate::AppState;
+use crate::ServiceState;
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CustomRequest, CustomResult,
@@ -31,13 +31,16 @@ use std::sync::Arc;
 /// legacy 会话模式（默认开）承载租约/端口持有的会话语义；`disable_allowed_hosts`
 /// 对齐现状——本产品监听 LAN，不做 Host 校验（rmcp 默认只认 loopback）。
 pub(crate) fn streamable_http(
-    state: AppState,
+    state: ServiceState,
 ) -> StreamableHttpService<McpService, LocalSessionManager> {
-    let config = StreamableHttpServerConfig::default().disable_allowed_hosts();
+    let config = StreamableHttpServerConfig::default()
+        .disable_allowed_hosts()
+        .with_cancellation_token(state.connections.cancellation());
     let session_manager = Arc::new(LocalSessionManager::default());
     StreamableHttpService::new(
         move || {
             Ok(McpService {
+                worker: state.connections.enter(),
                 state: state.clone(),
                 token: Default::default(),
             })
@@ -50,19 +53,31 @@ pub(crate) fn streamable_http(
 #[derive(Clone, Copy)]
 pub(crate) struct PolicyRevision(pub u64);
 
-/// 每个会话一个服务。仅实际执行工具的实例需要回收业务资源。
+/// 初始化请求和响应共享签发结果。即使仅由别的连接代为调用，也要在 worker 退出时清理。
+#[derive(Clone, Default)]
+pub(crate) struct IssuedSession(pub Arc<std::sync::OnceLock<String>>);
+
 pub(crate) struct McpService {
-    state: AppState,
-    token: std::sync::OnceLock<String>,
+    worker: Option<ss_core::tasks::Worker>,
+    state: ServiceState,
+    token: std::sync::OnceLock<IssuedSession>,
 }
 
 impl Drop for McpService {
     fn drop(&mut self) {
         // DELETE 和空闲超时都会结束 worker。等最后一个 handler 退出后再清理。
-        if let Some(token) = self.token.take() {
+        if let Some(token) = self.token.get().and_then(|s| s.0.get()).cloned() {
             let state = self.state.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move { crate::mcp::end_session(&token, &state).await });
+                let worker = self.worker.take();
+                runtime.spawn(async move {
+                    let _worker = worker;
+                    crate::in_storage(
+                        state.storage.clone(),
+                        crate::mcp::end_session(&token, &state),
+                    )
+                    .await
+                });
             }
         }
     }
@@ -102,6 +117,22 @@ mod tests {
 }
 
 impl ServerHandler for McpService {
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, McpError> {
+        if let Some(slot) = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|p| p.extensions.get::<IssuedSession>())
+        {
+            let _ = self.token.set(slot.clone());
+        }
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     /// initialize 的响应体：serverInfo.name 分叉自报（与 JSON 面同源），协议版本钉
     /// 2024-11-05，capabilities 与 JSON 面逐字节一致。原 `session_token` 体字段不再
     /// 携带（rmcp 类型化结构无自定义字段出口）——会话标识走 `Mcp-Session-Id` 头。
@@ -111,7 +142,7 @@ impl ServerHandler for McpService {
             .mcp_extensions
             .iter()
             .find_map(|e| e.server_name())
-            .unwrap_or_else(|| "serial-studio".into());
+            .unwrap_or_else(|| self.state.mcp.name.into());
         let mut tools = ToolsCapability::default();
         tools.list_changed = Some(false);
         let mut prompts = PromptsCapability::default();
@@ -121,7 +152,7 @@ impl ServerHandler for McpService {
         capabilities.prompts = Some(prompts);
         let mut info = ServerConfig::new(capabilities);
         info.protocol_version = ProtocolVersion::V_2024_11_05;
-        info.server_info = Implementation::new(server_name, env!("CARGO_PKG_VERSION"));
+        info.server_info = Implementation::new(server_name, self.state.mcp.version);
         info
     }
 
@@ -134,7 +165,7 @@ impl ServerHandler for McpService {
     /// SEP-2243 头校验（Mcp-Param-*）用的 schema 查询。只报可见面（与 tools/list
     /// 同源）；隐藏工具回 None，rmcp 跳过参数校验，调用照常分发（隐藏≠禁用）。
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        let list = crate::mcp::handle_tools_list(&self.state.mcp_extensions);
+        let list = crate::mcp::handle_tools_list(&self.state);
         list["tools"]
             .as_array()?
             .iter()
@@ -148,7 +179,7 @@ impl ServerHandler for McpService {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let value = crate::mcp::handle_tools_list(&self.state.mcp_extensions);
+        let value = crate::mcp::handle_tools_list(&self.state);
         serde_json::from_value(value).map_err(from_value_error)
     }
 
@@ -174,7 +205,11 @@ impl ServerHandler for McpService {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| McpError::invalid_request("缺少会话标识", None))?;
-        let session = self.token.get_or_init(|| header.to_owned());
+        let session = self
+            .token
+            .get_or_init(Default::default)
+            .0
+            .get_or_init(|| header.to_owned());
         let arguments = request.arguments.map(Value::Object).unwrap_or(json!({}));
         let params = json!({ "name": request.name, "arguments": arguments });
         let grant = parts.extensions.get::<crate::access_http::Grant>().cloned();
@@ -196,9 +231,12 @@ impl ServerHandler for McpService {
             return Err(McpError::invalid_request("不允许跨站访问密码管理", None));
         }
         let call = crate::mcp::call_with_grant(&params, Some(session), &self.state, grant, local);
+        let call = crate::in_storage(self.state.storage.clone(), call);
+        let stop = self.state.connections.cancellation();
         tokio::pin!(call);
         let value = tokio::select! {
             biased;
+            _ = stop.cancelled() => return Err(McpError::invalid_request("service closed", None)),
             _ = policy.wait_for(|r| *r != revision.0) => {
                 return Err(McpError::invalid_request("访问策略已变更，请求中止", None));
             }
@@ -225,7 +263,7 @@ impl ServerHandler for McpService {
         _context: RequestContext<RoleServer>,
     ) -> Result<GetPromptResponse, McpError> {
         let params = json!({ "name": request.name });
-        let value = crate::mcp::handle_prompts_get(&params);
+        let value = crate::mcp::handle_prompts_get(&params, &self.state.mcp);
         let result: GetPromptResult = serde_json::from_value(value).map_err(|_| {
             McpError::invalid_params(format!("Unknown prompt: {}", request.name), None)
         })?;

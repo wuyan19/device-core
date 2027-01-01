@@ -8,7 +8,7 @@ mod commands;
 
 use crate::access_http::{self, Grant, SecureTransport};
 use crate::protocol::{data_frame, to_json, ClientMsg, OutFrame, ServerMsg};
-use crate::AppState;
+use crate::ServiceState;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -31,7 +31,7 @@ pub(crate) struct AccessQuery {
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(state): State<AppState>,
+    State(state): State<ServiceState>,
     secure: Option<Extension<SecureTransport>>,
     peer: Option<ConnectInfo<std::net::SocketAddr>>,
     Query(query): Query<AccessQuery>,
@@ -67,11 +67,18 @@ pub async fn ws_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let show_locked = query.access_ui == Some(1) && same_origin;
-    ws.on_upgrade(move |socket| handle_socket(socket, state, grant, show_locked))
+    ws.on_upgrade(move |socket| {
+        crate::in_storage(state.storage.clone(), handle_socket(socket, state, grant, show_locked))
+    })
 }
 
-async fn pair(mut socket: WebSocket, state: AppState, peer: std::net::IpAddr, secure: bool) {
-    let request = tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()).await;
+async fn pair(mut socket: WebSocket, state: ServiceState, peer: std::net::IpAddr, secure: bool) {
+    let Some(_worker) = state.connections.enter() else { return };
+    let stop = state.connections.cancellation();
+    let request = tokio::select! {
+        _ = stop.cancelled() => return,
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), socket.recv()) => result,
+    };
     let Ok(Some(Ok(Message::Text(text)))) = request else { return };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return };
     let reply = match state.access.verify(value.get("code").and_then(|v| v.as_str()).unwrap_or("").trim(), peer, secure) {
@@ -81,7 +88,9 @@ async fn pair(mut socket: WebSocket, state: AppState, peer: std::net::IpAddr, se
     let _ = socket.send(Message::Text(reply.to_string())).await;
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_locked: bool) {
+async fn handle_socket(socket: WebSocket, state: ServiceState, grant: Grant, show_locked: bool) {
+    let Some(_worker) = state.connections.enter() else { return };
+    let stop = state.connections.cancellation();
     let mut access_changes = state.access.subscribe();
     if !grant.current(&state) { return; }
     // TODO(心跳对称): 客户端→服务端方向已由前端应用层 ping/pong 探活；反向（服务端探客户端死活）
@@ -96,7 +105,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     // 输出 channel：所有要发给 client 的消息汇到这里统一发送（避免 select 中 &mut 冲突）
     let (out_tx, mut out_rx) = mpsc::channel::<OutFrame>(64);
 
-    // 踢出通知:被本地 force_close 时,经 AppState.kickers 点对点下发 Kicked 消息
+    // 踢出通知:被本地 force_close 时,经 ServiceState.kickers 点对点下发 Kicked 消息
     // (不靠 EventBus 广播——广播 Lagged 会丢,踢人须必送达)。mpsc 而非 oneshot:
     // 同一连接生命周期内可能被踢多个端口,信道须可重复触发。
     let (kick_tx, mut kicked_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -201,7 +210,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     });
 
     // 脚本库变更 → 通知客户端重新拉取脚本列表(MCP/Tauri 写入后前端即时刷新)。
-    let mut script_rx = state.script_bus.subscribe();
+    let mut script_rx = state.scripts.script_bus.subscribe();
     let out_tx_script = out_tx.clone();
     let script_task = tokio::spawn(async move {
         loop {
@@ -265,6 +274,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     loop {
         if !grant.current(&state) { break; }
         tokio::select! {
+            _ = stop.cancelled() => break,
             _ = access_changes.changed() => {},
             _ = expiry.tick() => {reservations.lock().unwrap().retain(|_,r|r.created.elapsed().as_secs()<125);},
             _ = sensitive.join_next(), if !sensitive.is_empty() => {},
@@ -326,11 +336,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     meta_task.abort();
     script_task.abort();
     device_task.abort();
+    let _ = tokio::join!(groups_task,event_task,meta_task,script_task,device_task);
     state.kickers.lock().unwrap().remove(&session);
     crate::ssh::files::release_owner(&state.ssh, &format!("ws:{session:?}")).await;
     // 本 session 启动的脚本跟着停(防 orphan:客户端断连后脚本继续占并发槽,无超时后变无界)
     let orphan_aborts: Vec<Arc<AtomicBool>> = state
-        .script_runs
+        .scripts.script_runs
         .lock()
         .unwrap()
         .iter()
@@ -351,13 +362,13 @@ async fn handle_socket(socket: WebSocket, state: AppState, grant: Grant, show_lo
     tracing::info!("WS 客户端断开 (session={:?})", session);
 }
 
-fn public_devices(state: &AppState) -> Vec<crate::protocol::DeviceStateView> {
+fn public_devices(state: &ServiceState) -> Vec<crate::protocol::DeviceStateView> {
     state.devices.device_states().into_iter().filter(|d| {
         !state.access.blocked_all() && !state.devices.is_private(&d.id)
     }).collect()
 }
 
-fn event_visible(event: &SerialEvent, state: &AppState, grant: &Grant, session: SessionId) -> bool {
+fn event_visible(event: &SerialEvent, state: &ServiceState, grant: &Grant, session: SessionId) -> bool {
     let port = match event {
         SerialEvent::DataReceived { port, .. }
         | SerialEvent::PortOpened { port }
@@ -365,21 +376,21 @@ fn event_visible(event: &SerialEvent, state: &AppState, grant: &Grant, session: 
         | SerialEvent::PortDisconnected { port }
         | SerialEvent::HoldersChanged { port, .. }
         | SerialEvent::Error { port, .. } => port,
-        SerialEvent::ScriptLog { run_id, .. } => return state.script_runs.lock().unwrap().get(run_id)
+        SerialEvent::ScriptLog { run_id, .. } => return state.scripts.script_runs.lock().unwrap().get(run_id)
             .is_some_and(|run| matches!(run.owner, crate::ScriptOwner::Session(owner) if owner == session)),
     };
     !access_http::local_only(state, port)
         && (!state.access.protects(port) || grant.authenticated(state, false))
 }
 
-fn host_blocked(state: &AppState, grant: &Grant, host: &str) -> bool {
+fn host_blocked(state: &ServiceState, grant: &Grant, host: &str) -> bool {
     let route = ss_core::compose_port_key(host, "shell");
     access_http::local_only(state, &route) || (state.access.protects(&route) && !grant.authenticated(state, false))
 }
 
 fn visible_groups(
     mut snapshot: crate::port_groups::Snapshot,
-    state: &AppState,
+    state: &ServiceState,
     grant: &Grant,
 ) -> crate::port_groups::Snapshot {
     snapshot.data.assignments.retain(|port, _| {
@@ -421,7 +432,7 @@ fn event_to_msg(event: &SerialEvent) -> Option<OutFrame> {
 async fn send_library_result(
     request_id: String,
     result: Result<crate::libraries::Snapshot, String>,
-    state: &AppState,
+    state: &ServiceState,
     out_tx: &mpsc::Sender<OutFrame>,
 ) {
     let (items, error) = match result {
@@ -440,7 +451,7 @@ async fn send_library_result(
 
 async fn handle_client_msg(
     msg: ClientMsg,
-    state: &AppState,
+    state: &ServiceState,
     out_tx: &mpsc::Sender<OutFrame>,
     session: SessionId,
     grant: &Grant,
@@ -521,7 +532,7 @@ async fn handle_client_msg(
                 crate::libraries::patch(kind, &changes, &state.instance_id)
             };
             if result.is_ok() && !changes.is_empty() {
-                let _ = state.script_bus.send(());
+                let _ = state.scripts.script_bus.send(());
             }
             send_library_result(request_id, result, state, out_tx).await;
         }
@@ -694,7 +705,7 @@ async fn handle_client_msg(
             // paused 为占位 flag:宏不感知暂停(Pause/Resume 对宏 run_id 是 no-op,kind 区分后 warn)。
             let abort = Arc::new(AtomicBool::new(false));
             {
-                let mut runs = state.script_runs.lock().unwrap();
+                let mut runs = state.scripts.script_runs.lock().unwrap();
                 if runs.contains_key(&run_id) {
                     return;
                 }
@@ -708,7 +719,7 @@ async fn handle_client_msg(
                 },
             );
             }
-            let script_runs = state.script_runs.clone();
+            let script_runs = state.scripts.script_runs.clone();
             let run_id_for_cleanup = run_id.clone();
             let _ = out_tx
                 .send(to_json(ServerMsg::Ok {
@@ -717,7 +728,9 @@ async fn handle_client_msg(
                     req: None,
                 }))
                 .await;
+            let worker = state.connections.enter();
             tokio::spawn(async move {
+                let _worker = worker;
                 let result = ss_core::run_macro_canonical(&port, &mac, &manager, abort).await;
                 script_runs.lock().unwrap().remove(&run_id_for_cleanup);
                 let msg = match result {
@@ -746,7 +759,7 @@ async fn handle_client_msg(
         } => {
             // 远程路径强制闸门:服务器默认 0.0.0.0 无认证,脚本执行须显式开启
             if script_restricted || !state
-                .enable_scripting
+                .scripts.enable_scripting
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
                 let _ = out_tx
@@ -762,7 +775,7 @@ async fn handle_client_msg(
             }
             // 并发上限:防远程同时起大量脚本线程(每脚本一个 OS 线程 + QuickJS runtime)DoS。
             // permit 随下方 spawn 闭包结束自动释放。
-            let permit = match state.script_semaphore.clone().try_acquire_owned() {
+            let permit = match state.scripts.script_semaphore.clone().try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
                     let _ = out_tx
@@ -782,7 +795,7 @@ async fn handle_client_msg(
             let abort = Arc::new(AtomicBool::new(false));
             let paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
             {
-                let mut runs = state.script_runs.lock().unwrap();
+                let mut runs = state.scripts.script_runs.lock().unwrap();
                 if runs.contains_key(&run_id) {
                     return;
                 }
@@ -798,7 +811,7 @@ async fn handle_client_msg(
             }
             let manager = state.manager.clone();
             let out_tx2 = out_tx.clone();
-            let script_runs = state.script_runs.clone();
+            let script_runs = state.scripts.script_runs.clone();
             let run_id_for_cleanup = run_id.clone();
             let _ = out_tx
                 .send(to_json(ServerMsg::Ok {
@@ -807,7 +820,10 @@ async fn handle_client_msg(
                     req: None,
                 }))
                 .await;
+            let log_file = (state.scripts.log_file)(&port, Some(&name));
+            let worker = state.connections.enter();
             tokio::spawn(async move {
+                let _worker = worker;
                 let _permit = permit; // 持有到脚本结束
                                       // None 超时 = 无总时长上限(长跑复现);停止靠 abort + sleep 分段轮询。
                 let result = ss_core::run_script_with_timeout(
@@ -822,7 +838,7 @@ async fn handle_client_msg(
                     None, // GUI 日志走 EventBus 实时推(按 run_id 路由),无需 sink
                     // 落盘策略唯一在 script_logs(开关开才 Some);远程 GUI 无服务端目录入口,
                     // 路径不进 WS 协议,仅供服务端侧排查时按目录定位
-                    crate::script_logs::log_file_for(&port, Some(&name)),
+                    log_file,
                     None, // WS 客户端非 MCP 来源,写闸不适用
                 )
                 .await;
@@ -848,7 +864,7 @@ async fn handle_client_msg(
             // 锁内取 abort Arc,锁随 block 结束立即释放,再 store/send——避免持 std 锁跨 await(非 Send)
             let abort = {
                 state
-                    .script_runs
+                    .scripts.script_runs
                     .lock()
                     .unwrap()
                     .get(&run_id)
@@ -880,7 +896,7 @@ async fn handle_client_msg(
             // 锁内取 paused Arc + kind,锁随 block 结束立即释放,再 store/send——对齐 StopScript 写法。
             let run = {
                 state
-                    .script_runs
+                    .scripts.script_runs
                     .lock()
                     .unwrap()
                     .get(&run_id)
@@ -922,7 +938,7 @@ async fn handle_client_msg(
         ClientMsg::ResumeScript { run_id } => {
             let run = {
                 state
-                    .script_runs
+                    .scripts.script_runs
                     .lock()
                     .unwrap()
                     .get(&run_id)
@@ -964,7 +980,7 @@ async fn handle_client_msg(
             // 与 StopScript 同表(script_runs):run_id uuid 不区分宏/脚本,abort flag 通用。
             let abort = {
                 state
-                    .script_runs
+                    .scripts.script_runs
                     .lock()
                     .unwrap()
                     .get(&run_id)
@@ -1035,11 +1051,11 @@ async fn handle_client_msg(
             // 身份,不对未认证连接无条件暴露指纹。旧版客户端形态(无字段)→
             // None → 应答同样无此字段(线格式与旧行为零差异)。
             let enable_scripting = !script_restricted && state
-                .enable_scripting
+                .scripts.enable_scripting
                 .load(std::sync::atomic::Ordering::Relaxed);
             let _ = out_tx
                 .send(to_json(ServerMsg::Version {
-                    version: env!("CARGO_PKG_VERSION").into(),
+                    version: state.mcp.version.into(),
                     enable_scripting,
                     binary_write_v1: true,
                     instance_id: req_id.map(|_| state.instance_id.to_string()),
@@ -1049,7 +1065,7 @@ async fn handle_client_msg(
         ClientMsg::GetScriptSkill => {
             let _ = out_tx
                 .send(to_json(ServerMsg::ScriptSkill {
-                    text: crate::SCRIPT_SKILL.into(),
+                    text: state.mcp.script_guide.into(),
                 }))
                 .await;
         }
@@ -1274,7 +1290,7 @@ type Reservations = Arc<std::sync::Mutex<std::collections::HashMap<uuid::Uuid, R
 
 async fn sensitive_frame(
     frame: zeroize::Zeroizing<Vec<u8>>,
-    state: &AppState,
+    state: &ServiceState,
     out: &mpsc::Sender<OutFrame>,
     session: SessionId,
     grant: &Grant,

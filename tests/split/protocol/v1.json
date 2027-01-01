@@ -1,0 +1,6 @@
+[
+  [{"type":"ports","ports":[{"name":"COM1","opened":true,"holders":2}]},["ports",[{"name":"COM1","opened":true,"holders":2}]]],
+  [{"type":"holders","port":"串口1","holders":3},["holders","串口1",3]],
+  [{"type":"meta_changed"},["metaChanged"]],
+  [[7,228,184,178,229,143,163,49,0,255,13],["data","串口1",[0,255,13]]]
+]

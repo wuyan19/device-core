@@ -25,7 +25,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 pub enum PortCommand {
     Reserve(oneshot::Sender<crate::isolation::Lease>),
     Secret(crate::isolation::Lease, zeroize::Zeroizing<String>),
-    Write(Bytes, oneshot::Sender<Result<usize, SerialError>>),
+    Write(Bytes, oneshot::Sender<Result<usize, SerialError>>, Option<crate::WriteGateFn>),
     Close(oneshot::Sender<()>),
 }
 
@@ -85,6 +85,22 @@ pub async fn run(
     port_name: String,
     port: Box<dyn PortIo>,
     quit: Arc<AtomicBool>,
+    command_rx: mpsc::Receiver<PortCommand>,
+    event_bus: Arc<EventBus>,
+    rx_buffer: Arc<RxBuffer>,
+    disconnect_tx: mpsc::Sender<Disconnect>,
+    instance: u64,
+) {
+    run_tracked(tokio_util::task::TaskTracker::new(), port_name, port, quit, command_rx,
+        event_bus, rx_buffer, disconnect_tx, instance).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_tracked(
+    io_tasks: tokio_util::task::TaskTracker,
+    port_name: String,
+    port: Box<dyn PortIo>,
+    quit: Arc<AtomicBool>,
     mut command_rx: mpsc::Receiver<PortCommand>,
     event_bus: Arc<EventBus>,
     rx_buffer: Arc<RxBuffer>,
@@ -132,7 +148,7 @@ pub async fn run(
     let (wake_reader, wake) = std::sync::mpsc::sync_channel(1);
     let shared_handle = Arc::ptr_eq(&read_port, &write_port);
     enum SerialWrite {
-        Write(Bytes, oneshot::Sender<Result<usize, SerialError>>),
+        Write(Bytes, oneshot::Sender<Result<usize, SerialError>>, Option<crate::WriteGateFn>),
         Drain(oneshot::Sender<()>),
     }
     let serial_writer = if mode == WriteMode::LocalSerial && !shared_handle {
@@ -140,10 +156,11 @@ pub async fn run(
         let port = write_port.clone();
         let wake = wake_reader.clone();
         let stopped = quit.clone();
-        let writer = tokio::task::spawn_blocking(move || {
+        let serial_name = port_name.clone();
+        let writer = io_tasks.spawn_blocking(move || {
             while let Some(item) = rx.blocking_recv() {
-                let (data, reply) = match item {
-                    SerialWrite::Write(data, reply) => (data, reply),
+                let (data, reply, check) = match item {
+                    SerialWrite::Write(data, reply, check) => (data, reply, check),
                     SerialWrite::Drain(done) => {
                         let _ = done.send(());
                         continue;
@@ -155,7 +172,12 @@ pub async fn run(
                 if reply.is_closed() {
                     continue;
                 }
-                let result = port.lock().unwrap().write_all(&data)
+                let mut handle = port.lock().unwrap();
+                if let Some(Err(e)) = check.map(|f| f(&serial_name)) {
+                    let _ = reply.send(Err(SerialError::WriteFailed(e)));
+                    continue;
+                }
+                let result = handle.write_all(&data)
                     .map(|()| data.len())
                     .map_err(|e| SerialError::WriteFailed(e.to_string()));
                 let _ = wake.try_send(());
@@ -166,7 +188,7 @@ pub async fn run(
     } else {
         None
     };
-    let mut read_handle = tokio::task::spawn_blocking(move || {
+    let mut read_handle = io_tasks.spawn_blocking(move || {
         let mut buf = [0u8; 16384];
         let idle = Duration::from_millis(1);
         while !quit_read.load(Ordering::Relaxed) {
@@ -247,7 +269,7 @@ pub async fn run(
                     }
                     if let Some(mut lease) = gate.reserve() {
                         let port=write_port.clone();
-                        if let Ok(Ok(guard))=tokio::task::spawn_blocking(move||port.lock().unwrap().reserve_sensitive()).await{
+                        if let Ok(Ok(guard))=io_tasks.spawn_blocking(move||port.lock().unwrap().reserve_sensitive()).await{
                             lease.2=guard;
                             let _ = reply.send(lease);
                         }
@@ -257,7 +279,7 @@ pub async fn run(
                     if !gate.owns(&lease) { continue; }
                     let port = write_port.clone();
                     let stop = quit.clone();
-                    tokio::task::spawn_blocking(move || {
+                    io_tasks.spawn_blocking(move || {
                         let mut writer = port.lock().unwrap();
                         if !stop.load(Ordering::Acquire) && lease.begin() {
                             let ok = writer.write_sensitive(data.as_bytes()).is_ok();
@@ -265,7 +287,7 @@ pub async fn run(
                         }
                     }).await.ok();
                 }
-                Some(PortCommand::Write(data, response_tx)) => {
+                Some(PortCommand::Write(data, response_tx, check)) => {
                     if gate.busy() {
                         let _ = response_tx.send(Err(SerialError::WriteFailed("认证隔离中".into())));
                         continue;
@@ -274,7 +296,7 @@ pub async fn run(
                         continue;
                     }
                     if let Some((writer, _)) = &serial_writer {
-                        if writer.send(SerialWrite::Write(data, response_tx)).await.is_err() {
+                        if writer.send(SerialWrite::Write(data, response_tx, check)).await.is_err() {
                             break;
                         }
                         continue;
@@ -287,7 +309,12 @@ pub async fn run(
                         }
                         repeating = if mode.pipeline(&data) { data.clone() } else { Bytes::new() };
                     }
-                    let pending = if shared_handle || !mode.pipeline(&data) {
+                    // Guarded writes stay ordered through completion, including remote receipts.
+                    if check.is_some() {
+                        while receipts.join_next().await.is_some() {}
+                        in_flight = 0;
+                    }
+                    let pending = if check.is_some() || shared_handle || !mode.pipeline(&data) {
                         None
                     } else {
                         write_port.lock().unwrap().submit_write(&data)
@@ -309,8 +336,13 @@ pub async fn run(
                     }
                     let port = Arc::clone(&write_port);
                     let wake = wake_reader.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        port.lock().unwrap().write_all(&data)?;
+                    let name = port_name.clone();
+                    let result = io_tasks.spawn_blocking(move || {
+                        let mut handle = port.lock().unwrap();
+                        if let Some(check) = check {
+                            check(&name).map_err(std::io::Error::other)?;
+                        }
+                        handle.write_all(&data)?;
                         let _ = wake.try_send(());
                         Ok::<_, std::io::Error>(data.len())
                     })

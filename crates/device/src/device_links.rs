@@ -210,6 +210,12 @@ mod tests {
         list[0].alternate_hosts.push("eddie.local".into());
         assert!(write(&path, list.clone()).is_err());
         list[0].alternate_hosts.clear();
+        fs::write(&backup, "conflict").unwrap();
+        assert!(write(&path,list.clone()).unwrap_err().contains("冲突"));
+        assert_eq!(fs::read_to_string(&path).unwrap(),raw);
+        assert_eq!(fs::read_to_string(&backup).unwrap(),"conflict");
+        fs::remove_file(&backup).unwrap();
+        write(&path, list.clone()).unwrap();
         write(&path, list.clone()).unwrap();
         assert_eq!(read(&path).unwrap(), list);
         assert_eq!(fs::read_to_string(&backup).unwrap(), raw);

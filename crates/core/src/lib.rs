@@ -22,6 +22,7 @@ pub mod rx_buffer;
 pub mod script;
 pub mod serial;
 pub mod types;
+pub mod tasks;
 
 pub use error::SerialError;
 pub use event_bus::{EventBus, SerialEvent};

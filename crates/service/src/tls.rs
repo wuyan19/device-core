@@ -25,7 +25,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HANDSHAKES: usize = 64;
 
-pub(super) fn acceptor(config: &AccessConfig) -> Result<TlsAcceptor, String> {
+pub fn acceptor(config: &AccessConfig) -> Result<TlsAcceptor, String> {
     let certs = CertificateDer::pem_file_iter(&config.tls_cert)
         .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
         .map_err(|e| format!("读取 HTTPS 证书失败：{e}"))?;

@@ -645,7 +645,7 @@ impl DeviceClient {
     }
 
     /// 连接主循环。由 DeviceClientManager::start spawn(每设备一次)。
-    pub(crate) async fn run(self: Arc<Self>) {
+    pub(crate) async fn run(self: Arc<Self>, tasks: ss_core::tasks::Tasks) {
         let cmd_rx = match self.cmd_rx.lock().await.take() {
             Some(rx) => rx,
             None => return, // 已启动(幂等保护)
@@ -680,7 +680,7 @@ impl DeviceClient {
                 Ok((ws, peer)) => {
                     tracing::info!("设备 {}({}) 已连接", self.inner.dev.id, self.inner.dev.host);
                     backoff = Duration::from_secs(1);
-                    self.session(ws, peer, Arc::clone(&cmd_rx)).await;
+                    self.session(&tasks, ws, peer, Arc::clone(&cmd_rx)).await;
                 }
                 Err(ConnectError::Unreachable { message }) => {
                     tracing::info!(
@@ -721,6 +721,7 @@ impl DeviceClient {
     /// 单次连接会话:reader + writer + watchdog。命令通道经 Arc 共享给本会话 writer。
     async fn session(
         &self,
+        tasks: &ss_core::tasks::Tasks,
         ws: WsStream,
         peer: Option<Peer>,
         cmd_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<DeviceCommand>>>,
@@ -797,7 +798,7 @@ impl DeviceClient {
 
         // writer:命令通道 → JSON → sink(独立任务,发送超时视为断连经 oneshot 通知主循环)
         let (writer_dead_tx, mut writer_dead_rx) = tokio::sync::oneshot::channel::<()>();
-        let writer = tokio::spawn({
+        let writer = tasks.spawn({
             let sink = Arc::clone(&sink);
             let inner = Arc::clone(&self.inner);
             let cmd_rx = cmd_rx;
@@ -881,8 +882,10 @@ impl DeviceClient {
         }
 
         // 会话结束:停 writer(set_offline 由 run 统一做,此处只等 writer 退出)
-        writer.abort();
-        let _ = writer.await;
+        if let Some(writer) = writer {
+            writer.abort();
+            let _ = writer.await;
+        }
     }
 
     /// 握手身份交换(段名=实例 id 的根基):发 Version 自报本机实例 id,

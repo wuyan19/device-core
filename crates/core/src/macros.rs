@@ -98,6 +98,7 @@ pub async fn run_macro(
 pub async fn run_macro_canonical(
     port: &str, mac: &Macro, manager: &SerialManager, abort: Arc<AtomicBool>,
 ) -> Result<(), MacroError> {
+    let _worker = manager.register_script(&abort).ok_or(MacroError::Aborted)?;
     for step in &mac.steps {
         // 步骤间检查 abort:覆盖 Send/Clear 之间的空隙(Delay/Expect 内部另有分段/select 兜底)。
         if abort.load(Ordering::Relaxed) {

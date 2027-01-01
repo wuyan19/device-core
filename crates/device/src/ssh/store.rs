@@ -134,14 +134,17 @@ fn known_file(dir: &Path) -> PathBuf {
 
 /// 读 ssh_hosts.json（不存在/损坏 → 空）。
 pub fn load() -> Vec<SshHostRecord> {
-    let _g = LOCK.lock().expect("ssh store lock poisoned");
     crate::config::config_dir()
-        .map(|d| {
-            std::fs::read_to_string(hosts_file(&d))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default()
-        })
+        .as_deref()
+        .map(load_at)
+        .unwrap_or_default()
+}
+
+pub fn load_at(dir: &Path) -> Vec<SshHostRecord> {
+    let _g = LOCK.lock().unwrap();
+    std::fs::read(hosts_file(dir))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default()
 }
 
@@ -156,9 +159,15 @@ pub(super) fn validate_file() -> Result<(), String> {
 
 /// 全量写 ssh_hosts.json（内存权威整张覆盖，前端 save 全量）。
 pub fn save(list: &[SshHostRecord]) -> Result<(), String> {
+    save_at(
+        &crate::config::config_dir().ok_or("无法定位配置目录")?,
+        list,
+    )
+}
+
+pub fn save_at(dir: &Path, list: &[SshHostRecord]) -> Result<(), String> {
     let _g = LOCK.lock().expect("ssh store lock poisoned");
-    let dir = crate::config::config_dir().ok_or("无法定位配置目录")?;
-    write_json(&hosts_file(&dir), list)
+    write_json(&hosts_file(dir), list)
 }
 
 fn write_json(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<(), String> {

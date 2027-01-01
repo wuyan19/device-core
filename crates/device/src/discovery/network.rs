@@ -3,14 +3,14 @@
 //!
 //! 只由用户在桌面连接编辑页显式触发，没有后台定时扫描；同一时刻只允许一个扫描，
 //! 进行中可取消，取消后迟到的观测不得进入缓存。
-use super::{display, neighbors, parse, remember, Lookup, Neighbor, Source};
+use super::{display, neighbors, parse, Lookup, Neighbor, Scanner, Source};
 use serde::Serialize;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -150,20 +150,18 @@ fn in_scope(networks: &[Network], ip: Ipv4Addr) -> bool {
 
 // ===== 扫描执行 =====
 
-/// 进行中的扫描的取消标志（单飞：同一时刻只允许一个扫描）。
-static ACTIVE: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+struct Cancel<'a>(Arc<AtomicBool>, &'a Scanner);
 
-struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    fn enter() -> Result<Self, String> {
-        let mut slot = ACTIVE.lock().unwrap();
+impl<'a> Cancel<'a> {
+    fn enter(scanner: &'a Scanner) -> Result<Self, String> {
+        let mut slot = scanner.active.lock().unwrap();
+        if scanner.closed.load(Ordering::Acquire) { return Err("scanner closed".into()); }
         if slot.is_some() {
             return Err("已有扫描正在进行，请等待完成或先取消".into());
         }
         let flag = Arc::new(AtomicBool::new(false));
         *slot = Some(Arc::clone(&flag));
-        Ok(Self(flag))
+        Ok(Self(flag, scanner))
     }
 
     fn requested(&self) -> bool {
@@ -171,10 +169,10 @@ impl Cancel {
     }
 }
 
-impl Drop for Cancel {
+impl Drop for Cancel<'_> {
     fn drop(&mut self) {
         // 只清自己的槽位：出错（Err/panic 展开）后下次扫描仍可发起
-        let mut slot = ACTIVE.lock().unwrap();
+        let mut slot = self.1.active.lock().unwrap();
         if slot.as_ref().is_some_and(|flag| Arc::ptr_eq(flag, &self.0)) {
             *slot = None;
         }
@@ -183,8 +181,22 @@ impl Drop for Cancel {
 
 /// 取消进行中的扫描（幂等）。
 pub fn cancel_scan() {
-    if let Some(flag) = ACTIVE.lock().unwrap().as_ref() {
-        flag.store(true, Ordering::Relaxed);
+    super::DEFAULT.cancel_scan()
+}
+
+impl Scanner {
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.cancel_scan();
+        while self.active.lock().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub fn cancel_scan(&self) {
+        if let Some(flag) = self.active.lock().unwrap().as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -250,64 +262,80 @@ pub fn scan(
     selected: usize,
     progress: &dyn Fn(Progress),
 ) -> Result<Scan, String> {
-    let target = parse(mac)?;
-    let cancel = Cancel::enter()?;
-    let interfaces = current_interfaces()?;
-    let choice = confirmed_scope(&interfaces, preview, selected)?;
-    let networks = [choice.network];
-    let scope = vec![choice];
-    let own: Vec<Ipv4Addr> = interfaces.iter().map(|i| i.address).collect();
-    let total: usize = networks.iter().map(|n| targets(n, &own).len()).sum();
-    let report = |status, candidates| Scan {
-        status,
-        scope: scope.clone(),
-        lookup: Lookup {
-            mac: Some(display(target)),
-            candidates,
-            read_at: super::now(),
-        },
-    };
+    super::DEFAULT.scan(mac, preview, selected, progress)
+}
 
-    if total == 0 {
-        return Ok(report(Status::Unsupported, vec![]));
-    }
-    progress(Progress {
-        sent: 0,
-        total,
-        wait_ms: SETTLE.as_millis() as u32,
-    });
-    let routes: Vec<(Ipv4Addr, Vec<Ipv4Addr>)> = networks
-        .iter()
-        .map(|n| (n.address, targets(n, &own)))
-        .collect();
-    if !probe(&routes, PROBE_PORT, &cancel, total, progress)? {
-        return Ok(report(Status::Cancelled, vec![]));
-    }
-    if !settle(total, &cancel, progress) {
-        return Ok(report(Status::Cancelled, vec![]));
-    }
-    if current_interfaces()? != interfaces {
-        return Err("本机网络已变化，请重新选择网段并确认。".into());
-    }
-    let selected_row = |index, ip| index == networks[0].interface && in_scope(&networks, ip);
-    let rows: Vec<Neighbor> = neighbors()?
-        .into_iter()
-        .map(|row| {
-            if selected_row(row.interface, row.ip) {
-                Neighbor {
-                    source: Source::Arp,
-                    ..row
+impl Scanner {
+    pub fn scan(
+        &self,
+        mac: &str,
+        preview: &[Scope],
+        selected: usize,
+        progress: &dyn Fn(Progress),
+    ) -> Result<Scan, String> {
+        let target = parse(mac)?;
+        let cancel = Cancel::enter(self)?;
+        let interfaces = current_interfaces()?;
+        let choice = confirmed_scope(&interfaces, preview, selected)?;
+        let networks = [choice.network];
+        let scope = vec![choice];
+        let own: Vec<Ipv4Addr> = interfaces.iter().map(|i| i.address).collect();
+        let total: usize = networks.iter().map(|n| targets(n, &own).len()).sum();
+        let report = |status, candidates| Scan {
+            status,
+            scope: scope.clone(),
+            lookup: Lookup {
+                mac: Some(display(target)),
+                candidates,
+                read_at: super::now(),
+            },
+        };
+
+        if total == 0 {
+            return Ok(report(Status::Unsupported, vec![]));
+        }
+        progress(Progress {
+            sent: 0,
+            total,
+            wait_ms: SETTLE.as_millis() as u32,
+        });
+        let routes: Vec<(Ipv4Addr, Vec<Ipv4Addr>)> = networks
+            .iter()
+            .map(|n| (n.address, targets(n, &own)))
+            .collect();
+        if !probe(&routes, PROBE_PORT, &cancel, total, progress)? {
+            return Ok(report(Status::Cancelled, vec![]));
+        }
+        if !settle(total, &cancel, progress) {
+            return Ok(report(Status::Cancelled, vec![]));
+        }
+        if current_interfaces()? != interfaces {
+            return Err("本机网络已变化，请重新选择网段并确认。".into());
+        }
+        let selected_row = |index, ip| index == networks[0].interface && in_scope(&networks, ip);
+        let rows: Vec<Neighbor> = neighbors()?
+            .into_iter()
+            .map(|row| {
+                if selected_row(row.interface, row.ip) {
+                    Neighbor {
+                        source: Source::Arp,
+                        ..row
+                    }
+                } else {
+                    row
                 }
-            } else {
-                row
-            }
-        })
-        .collect();
-    // 先用完整邻居表判断归属冲突，再限制本次显示的结果。
-    let mut candidates = super::lookup(&rows, Some(target), None)?.candidates;
-    candidates.retain(|c| selected_row(c.interface, c.ip));
-    remember(rows, networks_id_of(&interfaces));
-    Ok(report(Status::Completed, candidates))
+            })
+            .collect();
+        // 先用完整邻居表判断归属冲突，再限制本次显示的结果。
+        let mut candidates = super::lookup(&rows, Some(target), None)?.candidates;
+        candidates.retain(|c| selected_row(c.interface, c.ip));
+        let _slot = self.active.lock().unwrap();
+        if cancel.requested() {
+            return Ok(report(Status::Cancelled, vec![]));
+        }
+        self.remember(rows, networks_id_of(&interfaces));
+        Ok(report(Status::Completed, candidates))
+    }
 }
 
 /// 逐个地址发送探测；每批之间停顿并检查取消。返回 false = 已取消（未发完）。
@@ -484,9 +512,26 @@ mod tests {
         );
     }
 
-    /// 探测是空 UDP 报文，确实发往目标地址；取消后不再发送。
+    #[tokio::test]
+    async fn cancellation_is_per_runtime() {
+        let a = super::super::Recovery::local();
+        let b = super::super::Recovery::local();
+        let left = Cancel::enter(a.scanner()).unwrap();
+        let right = Cancel::enter(b.scanner()).unwrap();
+        let drain = async {
+            while !left.requested() { tokio::task::yield_now().await; }
+            drop(left);
+        };
+        tokio::join!(a.scanner().shutdown(), drain);
+        assert!(Cancel::enter(a.scanner()).is_err());
+        assert!(!right.requested());
+        assert!(Cancel::enter(b.scanner()).is_err());
+    }
+
     #[test]
     fn probe_sends_empty_datagrams_and_honors_cancel() {
+        use std::sync::Mutex;
+        let scanner = Scanner::default();
         let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
         listener
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -498,7 +543,7 @@ mod tests {
             total: 1,
             wait_ms: 0,
         };
-        let (flag, reports) = (Cancel::enter().unwrap(), Mutex::new(vec![]));
+        let (flag, reports) = (Cancel::enter(&scanner).unwrap(), Mutex::new(vec![]));
         assert!(probe(&routes, port, &flag, 1, &|p| reports
             .lock()
             .unwrap()
@@ -513,8 +558,8 @@ mod tests {
         listener
             .set_read_timeout(Some(Duration::from_millis(300)))
             .unwrap();
-        let (flag, reports) = (Cancel::enter().unwrap(), Mutex::new(vec![]));
-        cancel_scan();
+        let (flag, reports) = (Cancel::enter(&scanner).unwrap(), Mutex::new(vec![]));
+        scanner.cancel_scan();
         assert!(!probe(&routes, port, &flag, 1, &|p| reports
             .lock()
             .unwrap()
@@ -522,9 +567,9 @@ mod tests {
         .unwrap());
         assert!(reports.lock().unwrap().is_empty());
         assert!(listener.recv_from(&mut buf).is_err(), "取消后不得再发探测");
-        assert!(Cancel::enter().is_err(), "进行中的扫描独占");
+        assert!(Cancel::enter(&scanner).is_err(), "进行中的扫描独占");
         drop(flag);
-        assert!(Cancel::enter().is_ok(), "结束后可再次扫描");
+        assert!(Cancel::enter(&scanner).is_ok(), "结束后可再次扫描");
     }
 
     /// 手动验证仅限明确指定的本机网段，默认忽略。

@@ -1,4 +1,4 @@
-use super::{access_http, to_json, AppState, ClientMsg, Grant, Message, OutFrame, ServerMsg};
+use super::{access_http, to_json, ServiceState, ClientMsg, Grant, Message, OutFrame, ServerMsg};
 use super::{Arc, SessionId};
 use bytes::Bytes;
 use ss_core::manager::WriteReceipt;
@@ -76,7 +76,7 @@ fn decode(message: Message) -> Result<Request, OutFrame> {
 }
 
 struct Context {
-    state: AppState,
+    state: ServiceState,
     grant: Grant,
     tx: mpsc::Sender<OutFrame>,
     session: SessionId,
@@ -100,7 +100,7 @@ pub(super) struct Commands {
 
 impl Commands {
     pub(super) fn new(
-        state: AppState,
+        state: ServiceState,
         grant: Grant,
         tx: mpsc::Sender<OutFrame>,
         session: SessionId,

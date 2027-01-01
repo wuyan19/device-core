@@ -74,10 +74,15 @@ impl RxBuffer {
     /// 持续流式数据（间隙始终 <idle_ms）会一直阻塞到 deadline。这两种场景需评估 idle_ms
     /// 取值或改用 drain()/serial_read。返回内容包含调用时已缓冲的全部数据。
     pub fn drain_quiet(&self, deadline_ms: u64, idle_ms: u64) -> Vec<u8> {
+        self.drain_checked(deadline_ms, idle_ms, || true)
+    }
+
+    pub(crate) fn drain_checked(&self, deadline_ms: u64, idle_ms: u64, active: impl Fn() -> bool) -> Vec<u8> {
         let deadline = Instant::now() + Duration::from_millis(deadline_ms);
         let idle = Duration::from_millis(idle_ms);
         let mut buf = self.buf.lock().unwrap();
         let mut out = Vec::new();
+        if !active() { return out; }
         let mut seen_data = !buf.is_empty();
         out.extend(buf.drain(..));
         loop {
@@ -92,6 +97,7 @@ impl RxBuffer {
                 .wait_timeout(buf, wait)
                 .unwrap_or_else(|e| e.into_inner());
             buf = guard;
+            if !active() { return Vec::new(); }
             if !buf.is_empty() {
                 out.extend(buf.drain(..));
                 seen_data = true;

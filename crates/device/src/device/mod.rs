@@ -86,6 +86,7 @@ pub struct DeviceClientManager {
     devices: std::sync::Mutex<HashMap<String, Arc<DeviceClient>>>,
     device_bus: broadcast::Sender<DeviceEvent>,
     meta_bus: broadcast::Sender<()>,
+    tasks: ss_core::tasks::Tasks,
     started: AtomicBool,
     /// self-weak(装配后 `bind` 注入):client 握手学到对端实例 id 时反向调
     /// [`Self::adopt_device_id`],避免 client 持强引用造成 Arc 循环。
@@ -102,6 +103,14 @@ struct DeviceCredential {
 }
 
 impl DeviceClientManager {
+    pub async fn shutdown(&self) {
+        self.tasks.cancel();
+        for client in self.devices.lock().unwrap().values() {
+            client.stop();
+        }
+        self.tasks.shutdown().await;
+    }
+
     /// 只取通过握手且仍在线的主 WebSocket，不使用配对或文件传输连接。
     pub fn online_peer(&self, id: &str, host: &str, port: u16) -> Option<crate::discovery::Peer> {
         let devices = self.devices.lock().unwrap();
@@ -130,6 +139,7 @@ impl DeviceClientManager {
             devices: std::sync::Mutex::new(HashMap::new()),
             device_bus,
             meta_bus,
+            tasks: Default::default(),
             started: AtomicBool::new(false),
             self_weak: std::sync::Mutex::new(std::sync::Weak::new()),
             instance_id: instance_id.into(),
@@ -292,7 +302,7 @@ impl DeviceClientManager {
         let clients: Vec<Arc<DeviceClient>> =
             self.devices.lock().unwrap().values().cloned().collect();
         for c in clients {
-            tokio::spawn(async move { c.run().await });
+            self.tasks.spawn(c.run(self.tasks.clone()));
         }
     }
 
@@ -359,7 +369,7 @@ impl DeviceClientManager {
         let id = client.device().id.clone();
         devices.insert(id, Arc::clone(&client));
         if self.started.load(Ordering::Relaxed) {
-            tokio::spawn(async move { client.run().await });
+            self.tasks.spawn(client.run(self.tasks.clone()));
         }
     }
 

@@ -2,7 +2,7 @@
 use crate::{
     access_http::{self, Grant},
     ssh::{self, privileged::Operation, SshHostRecord},
-    AppState,
+    ServiceState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,7 +35,7 @@ pub enum Notice {
     ApproveSudo,
 }
 
-pub fn subscribe_notices(state: &AppState) -> tokio::sync::broadcast::Receiver<Notice> {
+pub fn subscribe_notices(state: &ServiceState) -> tokio::sync::broadcast::Receiver<Notice> {
     state.access.notices.subscribe()
 }
 
@@ -58,7 +58,7 @@ struct Request {
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl Request {
-    fn current(&self, state: &AppState) -> bool {
+    fn current(&self, state: &ServiceState) -> bool {
         state.access.revision() == self.revision
             && !state.access.blocked_all()
             && !access_http::restricted(state, &self.port)
@@ -86,7 +86,7 @@ impl Request {
     }
 }
 
-fn clean(list: &mut Vec<Request>, state: &AppState) {
+fn clean(list: &mut Vec<Request>, state: &ServiceState) {
     for r in list.iter_mut() {
         if r.until.is_some_and(|u| Instant::now() >= u) {
             r.until = None
@@ -104,7 +104,7 @@ fn clean(list: &mut Vec<Request>, state: &AppState) {
     list.retain(|r| r.created.elapsed().as_secs() < 360 || r.until.is_some());
 }
 
-pub fn revoke(state: &AppState, session: Option<&str>) {
+pub fn revoke(state: &ServiceState, session: Option<&str>) {
     crate::interactive::revoke(state, session);
     let mut list = state.access.broker.0.lock().unwrap();
     for r in list
@@ -117,7 +117,7 @@ pub fn revoke(state: &AppState, session: Option<&str>) {
     }
 }
 
-pub(crate) fn revoke_credential(state: &AppState, id: &str) {
+pub(crate) fn revoke_credential(state: &ServiceState, id: &str) {
     use ssh::SshAuthRecord::{Encrypted, Shared};
     let mut list = state.access.broker.0.lock().unwrap();
     for r in list.iter_mut() {
@@ -131,7 +131,7 @@ pub(crate) fn revoke_credential(state: &AppState, id: &str) {
     }
 }
 
-pub fn pending(state: &AppState) -> Vec<Value> {
+pub fn pending(state: &ServiceState) -> Vec<Value> {
     let mut list = state.access.broker.0.lock().unwrap();
     clean(&mut list, state);
     list.iter()
@@ -145,7 +145,7 @@ pub fn pending(state: &AppState) -> Vec<Value> {
         .collect()
 }
 
-pub fn decide(state: &AppState, id: &str, decision: &str) -> Result<(), String> {
+pub fn decide(state: &ServiceState, id: &str, decision: &str) -> Result<(), String> {
     if id.starts_with("interactive-") {
         return crate::interactive::decide(state, id, decision);
     }
@@ -173,7 +173,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn start(state: &AppState, r: &mut Request) {
+fn start(state: &ServiceState, r: &mut Request) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     r.cancel = Some(tx);
     r.status = "running";
@@ -187,7 +187,7 @@ fn start(state: &AppState, r: &mut Request) {
     );
     let mut policy = state.access.subscribe();
     let rev = r.revision;
-    tokio::spawn(async move {
+    state.connections.clone().spawn(async move {
         let result = tokio::select! {
             biased;
             _=rx=>return,
@@ -228,7 +228,7 @@ struct Unit {
 }
 
 pub(crate) fn call(
-    state: &AppState,
+    state: &ServiceState,
     name: &str,
     args: Value,
     session: Option<&str>,

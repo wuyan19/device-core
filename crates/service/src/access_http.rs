@@ -1,5 +1,5 @@
 use crate::access::VerifyError;
-use crate::{AppState, PortView};
+use crate::{ServiceState, PortView};
 use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 #[derive(Clone, Copy)]
 pub(crate) struct SecureTransport;
 
-fn cookie_name(state: &AppState, secure: bool) -> String {
+fn cookie_name(state: &ServiceState, secure: bool) -> String {
     if secure {
         "__Host-serial_studio_access".into()
     } else {
@@ -26,7 +26,7 @@ fn cookie_name(state: &AppState, secure: bool) -> String {
     }
 }
 
-fn session_cookie(state: &AppState, secure: bool, value: &str, extra: &str) -> String {
+fn session_cookie(state: &ServiceState, secure: bool, value: &str, extra: &str) -> String {
     let name = cookie_name(state, secure);
     let secure_flag = if secure { "; Secure" } else { "" };
     format!("{name}={value}; HttpOnly; SameSite=Strict; Path=/{secure_flag}{extra}")
@@ -40,7 +40,7 @@ pub(crate) struct Grant {
 }
 
 impl Grant {
-    pub(crate) fn new(state: &AppState, secure: bool, headers: &HeaderMap) -> Self {
+    pub(crate) fn new(state: &ServiceState, secure: bool, headers: &HeaderMap) -> Self {
         let revision = state.access.revision();
         let token = if state.access.config().allows_verification(secure) {
             let cookie_name = cookie_name(state, secure);
@@ -70,13 +70,13 @@ impl Grant {
         }
     }
 
-    pub(crate) fn authenticated(&self, state: &AppState, touch: bool) -> bool {
+    pub(crate) fn authenticated(&self, state: &ServiceState, touch: bool) -> bool {
         self.token
             .as_deref()
             .is_some_and(|token| state.access.validate(token, touch, self.secure))
     }
 
-    pub(crate) fn current(&self, state: &AppState) -> bool {
+    pub(crate) fn current(&self, state: &ServiceState) -> bool {
         self.revision == state.access.revision()
             && (self.token.is_none() || self.authenticated(state, false))
     }
@@ -96,16 +96,16 @@ pub(crate) fn origin_allowed(headers: &HeaderMap, secure: bool) -> bool {
         .is_some_and(|o| o.eq_ignore_ascii_case(&format!("{scheme}://{host}")))
 }
 
-pub(crate) fn local_only(state: &AppState, canonical: &str) -> bool {
+pub(crate) fn local_only(state: &ServiceState, canonical: &str) -> bool {
     let (device, _) = ss_core::split_port_key(canonical);
     state.devices.is_private(device)
 }
 
-pub(crate) fn restricted(state: &AppState, canonical: &str) -> bool {
+pub fn restricted(state: &ServiceState, canonical: &str) -> bool {
     state.access.protects(canonical) || local_only(state, canonical)
 }
 
-pub(crate) fn blocked_port(state: &AppState, grant: &Grant, canonical: &str) -> bool {
+pub(crate) fn blocked_port(state: &ServiceState, grant: &Grant, canonical: &str) -> bool {
     if local_only(state, canonical) {
         return true;
     }
@@ -129,7 +129,7 @@ pub(crate) fn blocked_port(state: &AppState, grant: &Grant, canonical: &str) -> 
 }
 
 pub(crate) async fn visible_ports(
-    state: &AppState,
+    state: &ServiceState,
     grant: &Grant,
     show_locked: bool,
 ) -> Vec<PortView> {
@@ -162,7 +162,7 @@ pub(crate) async fn visible_ports(
 }
 
 pub(crate) async fn status(
-    State(state): State<AppState>,
+    State(state): State<ServiceState>,
     secure: Option<Extension<SecureTransport>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
@@ -187,7 +187,7 @@ pub(crate) struct Verify {
 }
 
 pub(crate) async fn verify(
-    State(state): State<AppState>,
+    State(state): State<ServiceState>,
     secure: Option<Extension<SecureTransport>>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
@@ -234,7 +234,7 @@ pub(crate) async fn verify(
 }
 
 pub(crate) async fn logout(
-    State(state): State<AppState>,
+    State(state): State<ServiceState>,
     secure: Option<Extension<SecureTransport>>,
     headers: HeaderMap,
 ) -> Response {
@@ -263,7 +263,7 @@ pub(crate) async fn logout(
 /// JSON-RPC 解析全部移交 rmcp 壳（mcp_http.rs）；工具执行段的竞速由
 /// McpService::call_tool 内的第二段 select! 覆盖（200/SSE 头先于工具执行返回）。
 pub(crate) async fn mcp_guard(
-    State(state): State<AppState>,
+    State(state): State<ServiceState>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -283,9 +283,21 @@ pub(crate) async fn mcp_guard(
     }
     req.extensions_mut()
         .insert(crate::mcp_http::PolicyRevision(revision));
+    let issued = (!req.headers().contains_key("mcp-session-id"))
+        .then(crate::mcp_http::IssuedSession::default);
+    if let Some(slot) = &issued {
+        req.extensions_mut().insert(slot.clone());
+    }
     tokio::select! {
         biased;
         _ = policy.wait_for(|r| *r != revision) => StatusCode::FORBIDDEN.into_response(),
-        response = next.run(req) => response,
+        response = next.run(req) => {
+            if let Some(slot) = issued {
+                if let Some(id) = response.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
+                    let _ = slot.0.set(id.to_owned());
+                }
+            }
+            response
+        },
     }
 }

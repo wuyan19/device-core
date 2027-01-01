@@ -6,6 +6,7 @@ license.workspace = true
 description = "Serial Studio 核心库：多串口管理引擎"
 
 [dependencies]
+tokio-util = { version = "0.7", features = ["rt"] }
 ss-credentials.workspace = true
 tokio = { workspace = true }
 serde = { workspace = true }

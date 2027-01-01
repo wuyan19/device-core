@@ -424,7 +424,9 @@ pub async fn run_script_with_timeout(
     // 独立 OS 线程 + current_thread runtime:内部 future(含 rquickjs 非 Send)无需跨线程。
     // abort 克隆一份进线程(interrupt handler 用);原 abort 留给尾部 map_aborted 判停止。
     let abort_for_thread = abort.clone();
+    let worker = manager.register_script(&abort).ok_or(ScriptError::Aborted)?;
     std::thread::spawn(move || {
+        let _worker = worker;
         // catch_unwind:rt.block_on 若 panic(rquickjs 在畸形输入下可能),转成 Engine 错误,
         // 否则 panic 会让 tx drop → 主线程只收到误导性的"通道关闭"。
         let run = std::panic::AssertUnwindSafe(|| {
@@ -564,7 +566,7 @@ async fn run_script_inner(
                                         return Ok(Some(format!("send gated ({}): {}", p, msg)));
                                     }
                                 }
-                                match mgr.send(&p, &data, "text", true).await {
+                                match mgr.send_guarded_canonical(&mgr.canon_key(&p), &data, "text", true, gate).await {
                                     Ok(_) => Ok::<Option<String>, rquickjs::Error>(None),
                                     Err(e) => {
                                         tracing::error!("脚本 send 失败: {}", e);

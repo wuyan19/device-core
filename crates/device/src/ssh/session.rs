@@ -86,6 +86,7 @@ const RECOVER_TIMEOUT: Duration = Duration::from_secs(6);
 /// 建连 + 认证 + 命令循环。连接失败:dead 置位 + **排空在途命令**(Open 立即回执
 /// 失败原因,调用方不等满超时),随后任务退出。
 pub(super) async fn run_session(
+    tasks: ss_core::tasks::Tasks,
     record: SshHostRecord,
     pin: Option<String>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SshCommand>,
@@ -113,7 +114,7 @@ pub(super) async fn run_session(
         }
     };
     if let Some(endpoint) = peer { let _ = active.set(endpoint); }
-    command_loop(handle, peer, record, &mut cmd_rx, dead).await
+    command_loop(tasks, handle, peer, record, &mut cmd_rx, dead).await
 }
 
 // ===== host key(TOFU,三态) =====
@@ -124,6 +125,7 @@ pub(super) async fn run_session(
 // `classified` 带回 connect_and_auth(russh 的 UnknownKey 错误本身不带指纹)。
 
 pub(crate) struct HostKeyChecker {
+    storage: Option<crate::config::Storage>,
     confirmed_once: Option<String>,
     pin: Option<String>,
     host: String,
@@ -241,7 +243,12 @@ impl client::Handler for HostKeyChecker {
     ) -> Result<bool, Self::Error> {
         let fp = fingerprint_of(key);
         let kt = key_type_of(key);
-        let known = store::known_fingerprint(&self.host, self.port);
+        // russh 在自己的任务中调用，显式传递发起连接的实例。
+        let read = || store::known_fingerprint(&self.host, self.port);
+        let known = match &self.storage {
+            Some(root) => root.with(read),
+            None => read(),
+        };
         // A one-time confirmation can cover a missing trust entry, never a mismatch.
         if let Some(expected) = &self.confirmed_once {
             if expected != &fp || self.pin.as_ref().is_some_and(|pin| pin != &fp) {
@@ -435,6 +442,7 @@ async fn establish(
     let dialed = AtomicBool::new(false);
     let r = tokio::time::timeout(limit, async {
         let checker = HostKeyChecker {
+            storage: crate::config::Storage::current(),
             confirmed_once: confirmed_once.map(str::to_owned),
             pin,
             host: record.host.clone(),
@@ -921,6 +929,7 @@ async fn authenticate(
 
 /// 命令循环:路由会话级命令到实例任务。连接级错误 → 标 dead + 关全部实例。
 async fn command_loop(
+    tasks: ss_core::tasks::Tasks,
     handle: Handle<HostKeyChecker>,
     peer: Option<Peer>,
     record: SshHostRecord,
@@ -940,7 +949,7 @@ async fn command_loop(
                     Ok(mut channel) => match open_pty_shell(&mut channel).await {
                         Ok(()) => {
                             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                            tokio::spawn(instance_task(channel, shared, rx));
+                            tasks.spawn(instance_task(channel, shared, rx));
                             instances.insert(instance.clone(), tx);
                             tracing::info!(
                                 "SSH 实例就绪 {} :: {} ({}@{}:{})",

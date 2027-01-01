@@ -3,7 +3,7 @@
 //! 连接层只依赖 [`Recovery`]——取候选（定位器 [`Locator`]，测试可注入模拟结果）、得到换址
 //! 决策（[`plan`]）、把"等待用户选择 / 已自动找回"通知桌面主窗口。本模块不发起登录、
 //! 不读凭据、不改连接配置；目标身份与授权的校验仍由各连接层在自己的握手里完成。
-use super::{lookup, parse, table, Candidate};
+use super::{lookup, parse, Candidate, Scanner};
 use serde::Serialize;
 use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc};
 use tokio::sync::broadcast;
@@ -23,12 +23,12 @@ pub trait Locator: Send + Sync {
 }
 
 /// 本机邻居表 ∪ 未过期的扫描缓存。只读已有结果，不发起扫描。
-pub struct Local;
+struct Local(Arc<Scanner>);
 
 impl Locator for Local {
     fn locate(&self, mac: &str, ips: &[Ipv4Addr]) -> Result<Found, String> {
         let target = parse(mac)?;
-        let rows = table()?;
+        let rows = self.0.table()?;
         Ok(Found {
             candidates: lookup(&rows, Some(target), None)?.candidates,
             // 只有可达记录才算数：缺少记录或已过期都不代表地址易主。
@@ -149,6 +149,7 @@ pub struct Notice {
 }
 
 struct Inner {
+    scanner: Arc<Scanner>,
     source: Box<dyn Locator>,
     events: broadcast::Sender<Notice>,
 }
@@ -159,7 +160,12 @@ pub struct Recovery(Arc<Inner>);
 
 impl Recovery {
     pub fn new(source: Box<dyn Locator>) -> Self {
+        Self::with_scanner(source, Arc::default())
+    }
+
+    fn with_scanner(source: Box<dyn Locator>, scanner: Arc<Scanner>) -> Self {
         Self(Arc::new(Inner {
+            scanner,
             source,
             events: broadcast::channel(64).0,
         }))
@@ -167,7 +173,12 @@ impl Recovery {
 
     /// 生产组装点：本机邻居表 + 扫描缓存。
     pub fn local() -> Self {
-        Self::new(Box::new(Local))
+        let scanner = Arc::<Scanner>::default();
+        Self::with_scanner(Box::new(Local(scanner.clone())), scanner)
+    }
+
+    pub fn scanner(&self) -> &Arc<Scanner> {
+        &self.0.scanner
     }
 
     /// 订阅换址通知（桌面壳转发给主窗口）。

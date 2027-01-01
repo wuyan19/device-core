@@ -1,7 +1,7 @@
 //! Global credential broker. A terminal lease belongs to exactly one request.
 use crate::{
     access_http::{self, Grant},
-    AppState,
+    ServiceState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ pub struct Edit {
     password: Option<String>,
     require_confirmation: Option<bool>,
 }
-pub fn manage(state: &AppState, edit: Edit) -> Result<Value, String> {
+pub fn manage(state: &ServiceState, edit: Edit) -> Result<Value, String> {
     let changed = edit
         .id
         .clone()
@@ -44,7 +44,7 @@ pub fn manage(state: &AppState, edit: Edit) -> Result<Value, String> {
     }
     result
 }
-fn manage_locked(state: &AppState, edit: Edit) -> Result<Value, String> {
+fn manage_locked(state: &ServiceState, edit: Edit) -> Result<Value, String> {
     let refs = crate::ssh::managed::references(&state.ssh);
     if refs.iter().any(|(id, purpose, ..)| {
         Some(id) == edit.id.as_ref()
@@ -139,7 +139,7 @@ impl Request {
             });
         }
     }
-    fn refresh(&mut self, state: &AppState) {
+    fn refresh(&mut self, state: &ServiceState) {
         let Some(t) = &self.terminal else { return };
         let status = t.status();
         if status == "applied" {
@@ -177,7 +177,7 @@ impl Request {
         Ok(())
     }
 }
-pub(crate) fn revoke(state: &AppState, session: Option<&str>) {
+pub(crate) fn revoke(state: &ServiceState, session: Option<&str>) {
     for r in state
         .access
         .interactive
@@ -190,7 +190,7 @@ pub(crate) fn revoke(state: &AppState, session: Option<&str>) {
         r.stop("revoked")
     }
 }
-pub(crate) fn pending(state: &AppState) -> Vec<Value> {
+pub(crate) fn pending(state: &ServiceState) -> Vec<Value> {
     let mut list = state.access.interactive.0.lock().unwrap();
     list.iter_mut()
         .filter_map(|r| {
@@ -225,7 +225,7 @@ pub struct Answer {
     save_as: Option<String>,
     require_confirmation: Option<bool>,
 }
-pub fn answer(state: &AppState, id: &str, decision: &str, answer: Answer) -> Result<(), String> {
+pub fn answer(state: &ServiceState, id: &str, decision: &str, answer: Answer) -> Result<(), String> {
     let input = answer.password.map(SensitiveInput::new).transpose()?;
     let mut list = state.access.interactive.0.lock().unwrap();
     let (id, revision) = id.split_once('/').ok_or("缺少终端预览版本")?;
@@ -286,7 +286,7 @@ pub fn answer(state: &AppState, id: &str, decision: &str, answer: Answer) -> Res
     };
     r.apply(revision, secret)
 }
-pub(crate) fn decide(state: &AppState, id: &str, decision: &str) -> Result<(), String> {
+pub(crate) fn decide(state: &ServiceState, id: &str, decision: &str) -> Result<(), String> {
     answer(state, id, decision, Answer::default())
 }
 #[derive(Deserialize)]
@@ -306,7 +306,7 @@ struct Query {
 }
 
 async fn status(
-    state: &AppState,
+    state: &ServiceState,
     session: &str,
     grant: Option<&Grant>,
     unverified: bool,
@@ -338,7 +338,7 @@ async fn status(
     }
 }
 pub(crate) async fn call(
-    state: &AppState,
+    state: &ServiceState,
     name: &str,
     args: Value,
     session: Option<&str>,
@@ -481,7 +481,7 @@ pub(crate) async fn call(
     }
     let watcher = state.clone();
     let key = id.clone();
-    tokio::spawn(async move {
+    state.connections.spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let mut rows = watcher.access.interactive.0.lock().unwrap();

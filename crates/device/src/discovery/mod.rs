@@ -192,30 +192,38 @@ struct Cached {
     rows: Vec<Neighbor>,
 }
 
-static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
-
-/// 记住一次扫描的观测（仅内存，见 [`SCAN_TTL`]）。
-fn remember(rows: Vec<Neighbor>, networks: String) {
-    *CACHE.lock().unwrap() = Some(Cached {
-        networks,
-        at: Instant::now(),
-        rows,
-    });
+/// 每个运行时独立持有扫描结果和正在进行的扫描。
+#[derive(Default)]
+pub struct Scanner {
+    closed: std::sync::atomic::AtomicBool,
+    cache: Mutex<Option<Cached>>,
+    active: Mutex<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
 
-/// 邻居表 ∪ 未过期的扫描缓存。
-fn table() -> Result<Vec<Neighbor>, String> {
-    let live = neighbors()?;
-    let networks = network::networks_id();
-    let now = Instant::now();
-    let mut cached = CACHE.lock().unwrap();
-    if cached
-        .as_ref()
-        .is_some_and(|c| now.saturating_duration_since(c.at) >= SCAN_TTL || c.networks != networks)
-    {
-        *cached = None; // 已过期或本机网络已变化：整体作废
+static DEFAULT: std::sync::LazyLock<Scanner> = std::sync::LazyLock::new(Scanner::default);
+impl Scanner {
+    /// 记住一次扫描的观测（仅内存，见 [`SCAN_TTL`]）。
+    fn remember(&self, rows: Vec<Neighbor>, networks: String) {
+        *self.cache.lock().unwrap() = Some(Cached {
+            networks,
+            at: Instant::now(),
+            rows,
+        });
     }
-    Ok(merge_cached(live, cached.as_ref(), now, &networks))
+
+    /// 邻居表 ∪ 未过期的扫描缓存。
+    fn table(&self) -> Result<Vec<Neighbor>, String> {
+        let live = neighbors()?;
+        let networks = network::networks_id();
+        let now = Instant::now();
+        let mut cached = self.cache.lock().unwrap();
+        if cached.as_ref().is_some_and(|c| {
+            now.saturating_duration_since(c.at) >= SCAN_TTL || c.networks != networks
+        }) {
+            *cached = None; // 已过期或本机网络已变化：整体作废
+        }
+        Ok(merge_cached(live, cached.as_ref(), now, &networks))
+    }
 }
 
 fn merge_cached(
@@ -255,11 +263,17 @@ fn merge(mut live: Vec<Neighbor>, scanned: &[Neighbor]) -> Vec<Neighbor> {
 }
 
 pub fn query(mac: Option<&str>, peer: Option<Ipv4Addr>) -> Result<Lookup, String> {
-    let target = mac.map(parse).transpose()?;
-    if target.is_none() && peer.is_none() {
-        return Err("请输入 MAC 或 IPv4 地址".into());
+    DEFAULT.query(mac, peer)
+}
+
+impl Scanner {
+    pub fn query(&self, mac: Option<&str>, peer: Option<Ipv4Addr>) -> Result<Lookup, String> {
+        let target = mac.map(parse).transpose()?;
+        if target.is_none() && peer.is_none() {
+            return Err("请输入 MAC 或 IPv4 地址".into());
+        }
+        lookup(&self.table()?, target, peer)
     }
-    lookup(&table()?, target, peer)
 }
 
 #[cfg(any(target_os = "linux", test))]

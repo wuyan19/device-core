@@ -1,0 +1,12 @@
+{
+  "config": {
+    "baud_rate": 115200, "data_bits": "eight", "stop_bits": "one",
+    "parity": "none", "flow_control": "none", "line_ending": "lf"
+  },
+  "errors": [
+    {"kind": "auth_failed", "method": "password"},
+    {"kind": "host_key_unknown", "fingerprint": "new", "keyType": "ssh-ed25519"},
+    {"kind": "host_key_changed", "known": "old", "received": "new", "keyType": "ssh-ed25519"},
+    {"kind": "other", "message": "timeout"}
+  ]
+}

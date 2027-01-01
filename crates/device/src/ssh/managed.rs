@@ -365,6 +365,15 @@ fn summary_legacy(mut hosts: Vec<Host>) -> Vec<Host> {
 
 pub fn save(
     manager: &SshManager,
+    hosts: Vec<Host>,
+    desktop: bool,
+    verified: Option<&str>,
+) -> Result<(), String> {
+    manager.with_storage(|| save_in(manager, hosts, desktop, verified))
+}
+
+fn save_in(
+    manager: &SshManager,
     mut hosts: Vec<Host>,
     desktop: bool,
     verified: Option<&str>,
